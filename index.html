@@ -2612,23 +2612,97 @@ function payloadCentral(){
   return {versao:2,geradoEm:new Date().toISOString(),animais:DB.animais||[],movimentacoes:DB.movimentacoes||[],setores:DB.setores||[],config:DB.config||{}};
 }
 let _syncTimer=null, _syncEmAndamento=false, _syncPendente=false, _syncPromise=null, SYNC_ERRO='';
+// Reaplica somente vendas/baixas individuais adicionadas por uma importação
+// conferida. Nunca mescla exclusões, edições de cadastro ou restaurações.
+function loteMovReconciliavel(base,local,reason){
+ if(reason!=='Importação de movimentações conferida'||!base||!local)return null;
+ const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ if(!['animais','setores','config'].every(k=>eq(base[k],local[k])))return null;
+ if(!Array.isArray(base.movimentacoes)||!Array.isArray(local.movimentacoes))return null;
+ const antigos=new Map(base.movimentacoes.map(m=>[m.id,m]));
+ const atuais=new Map(local.movimentacoes.map(m=>[m.id,m]));
+ if(antigos.size!==base.movimentacoes.length||atuais.size!==local.movimentacoes.length)return null;
+ for(const [id,m] of antigos)if(!atuais.has(id)||!eq(m,atuais.get(id)))return null;
+ const novos=local.movimentacoes.filter(m=>!antigos.has(m.id));
+ if(!novos.length||novos.length>=100||novos.some(m=>!m.id||!m.animalId||erroFormatoSisbov(m.sisbov)||!normalizarSisbov(m.sisbov)||Number(m.quantidade||1)!==1||!TIPOS_BAIXA_DEFINITIVA.includes(m.tipo)))return null;
+ return novos;
+}
+async function reconciliarImportacaoPendente(){
+ if(!AUTH_ADMIN||!LOCAL_DIRTY)return false;
+ const lote=loteMovReconciliavel(BASE_CONFIRMADA,DB,PENDING_REASON);
+ if(!lote)return false;
+ const generation=DB_GENERATION;
+ const anterior=DB,baseAnterior=BASE_CONFIRMADA,revisionAnterior=CENTRAL_REVISION;
+ const data=await buscarBaseAutorizada();
+ if(!AUTH_ADMIN||!LOCAL_DIRTY||generation!==DB_GENERATION||!data?.payload||data.revision==null)return false;
+ const p=data.payload;
+ if(!Array.isArray(p.animais)||!Array.isArray(p.movimentacoes)||!Array.isArray(p.setores)||!p.config)return false;
+ const central={...p,config:{...p.config,_centralUpdatedAt:data.updated_at||p.geradoEm||''}};
+ const chaves=new Map(p.movimentacoes.map(m=>[chaveMovimentacaoImportacao(m),m]));
+ const ids=new Set(p.movimentacoes.map(m=>m.id));
+ const novos=[];
+ for(const m of lote){
+  const igual=chaves.get(chaveMovimentacaoImportacao(m));
+  if(igual){if(igual.animalId!==m.animalId||Number(igual.quantidade||1)!==1)return false;continue;}
+  const animais=p.animais.filter(a=>normalizarSisbov(a.sisbov)===normalizarSisbov(m.sisbov));
+  if(ids.has(m.id)||animais.length!==1||animais[0].id!==m.animalId)return false;
+  novos.push(m);
+ }
+ let candidate;
+ try{
+  DB=central;
+  const extras=[];
+  for(const m of novos){const copia={...m};const motivo=motivoBloqueioMovimentacao(copia,'',extras);if(motivo){SYNC_ERRO=motivo;return false;}extras.push(copia);}
+  const controle=analisarLoteMov(novos);if(controle.erros.length){SYNC_ERRO=controle.erros[0];return false;}
+  candidate=prepararLoteMov(novos);
+ }finally{DB=anterior;}
+ // Arquiva o rascunho anterior antes de trocar a revisão; jamais substitui a
+ // base central por um snapshot antigo.
+ const key='mapa_draft_archive_'+Date.now()+'_'+uid('draft');
+ await idbSet(key,{payload:anterior,revision:revisionAnterior,reason:PENDING_REASON,arquivadoEm:new Date().toISOString()});
+ await idbSet('mapa_last_draft_archive',key);
+ if(generation!==DB_GENERATION||!AUTH_ADMIN||DB!==anterior||BASE_CONFIRMADA!==baseAnterior)return false;
+ await idbSet('mapa_pending_draft',novos.length?{payload:candidate,revision:data.revision,reason:PENDING_REASON}:null);
+ if(generation!==DB_GENERATION||!AUTH_ADMIN||DB!==anterior){return false;}
+ DB=candidate;BASE_CONFIRMADA=structuredClone(central);CENTRAL_REVISION=data.revision;CONFLITO_CENTRAL=false;
+ LOCAL_DIRTY=novos.length>0;SYNC_ERRO='';
+ if(!LOCAL_DIRTY)PENDING_REASON='';
+ const aviso=document.getElementById('conflitoCentral');if(aviso)aviso.hidden=true;
+ invalidarMapaUICache();atualizarEstadoProtecao();
+ return true;
+}
 function sincronizarSupabase(){
   clearTimeout(_syncTimer);
   if(_syncPromise)return _syncPromise;
   if(!LOCAL_DIRTY)return Promise.resolve(true);
-  if(CONFLITO_CENTRAL||CENTRAL_REVISION==null){mostrarConflitoCentral();return Promise.resolve(false);}
   // Reserve the operation before any asynchronous access check. Both the
   // import confirmation and the automatic timer must await this same write.
   _syncEmAndamento=true;
   _syncPromise=(async()=>{
     try{
-      if(!await verificarAcessoAtual()||!podeGravar())return false;
-      if(!LOCAL_DIRTY)return true;
+      SYNC_ERRO='';
+      if(!await verificarAcessoAtual()){SYNC_ERRO='Não foi possível validar a sessão. Retome o acesso e tente novamente.';return false;}
+      if(!podeGravar()){SYNC_ERRO='Seu perfil não possui permissão de gravação.';return false;}
+      if(!LOCAL_DIRTY){SYNC_ERRO='A base mudou durante a validação do acesso. Confira os registros antes de repetir.';return false;}
+      if(CONFLITO_CENTRAL||CENTRAL_REVISION==null){
+        if(!await reconciliarImportacaoPendente()){SYNC_ERRO=SYNC_ERRO||'Versão central não validada ou alterada. Exporte o rascunho e confira a base atual.';mostrarConflitoCentral();return false;}
+        if(!LOCAL_DIRTY)return true;
+      }
       if(!confirmarGrandeAntesSalvar()){SYNC_ERRO='Confirmação da alteração não concluída.';return false;}
-      const generation=DB_GENERATION,snapshot=JSON.parse(JSON.stringify(payloadCentral()));
-      const {data,error}=await authClient.rpc('mapa_salvar',{p_payload:AUTH_ADMIN?snapshot:alteracoesOperador(snapshot),p_revision:CENTRAL_REVISION,p_reason:PENDING_REASON});
+      let generation=DB_GENERATION,snapshot=JSON.parse(JSON.stringify(payloadCentral()));
+      const gravar=()=>authClient.rpc('mapa_salvar',{p_payload:AUTH_ADMIN?snapshot:alteracoesOperador(snapshot),p_revision:CENTRAL_REVISION,p_reason:PENDING_REASON});
+      let {data,error}=await gravar();
       if(error)throw error;
-      if(!data?.ok){CONFLITO_CENTRAL=true;mostrarConflitoCentral();return false;}
+      if(data?.conflict&&generation===DB_GENERATION){
+        CONFLITO_CENTRAL=true;
+        if(await reconciliarImportacaoPendente()){
+          if(!LOCAL_DIRTY)return true;
+          if(!confirmarGrandeAntesSalvar()){SYNC_ERRO='Confirmação da alteração não concluída.';return false;}
+          generation=DB_GENERATION;snapshot=JSON.parse(JSON.stringify(payloadCentral()));
+          ({data,error}=await gravar());if(error)throw error;
+        }
+      }
+      if(!data?.ok){CONFLITO_CENTRAL=true;SYNC_ERRO=SYNC_ERRO||'A versão central mudou. O rascunho foi preservado; confira a base antes de continuar.';mostrarConflitoCentral();return false;}
       CENTRAL_REVISION=data.revision;BASE_CONFIRMADA=snapshot;SYNC_ERRO='';
       if(generation===DB_GENERATION){
         LOCAL_DIRTY=false;PENDING_REASON='';
@@ -2636,7 +2710,11 @@ function sincronizarSupabase(){
         // a failed import. Identical stale drafts are ignored on next load.
         try{await idbSet('mapa_pending_draft',null);}catch(e){console.warn('Falha ao limpar rascunho já sincronizado',e);}
       }else _syncPendente=true;
-      if(!AUTH_ADMIN&&!LOCAL_DIRTY)await carregarBaseCentral();
+      if(!LOCAL_DIRTY){
+        // Recarrega também após deduplicação efetuada pelo servidor.
+        if(!AUTH_ADMIN||data.deduplicated_groups>0)await carregarBaseCentral();
+        invalidarMapaUICache();
+      }
       atualizarEstadoProtecao();return !LOCAL_DIRTY;
     }catch(e){
       SYNC_ERRO=e.code==='57014'?'O banco demorou para concluir o salvamento.':e.message||'Falha de conexão com a nuvem.';
@@ -2685,9 +2763,10 @@ function mostrarConflitoCentral(){
 function agendarSyncCentral(){
   if(!podeGravar()) return;
   LOCAL_DIRTY=true;DB_GENERATION++;if(!PENDING_REASON)PENDING_REASON='Alteração de registros pelo proprietário';
-  void idbSet('mapa_pending_draft',{payload:JSON.parse(JSON.stringify(payloadCentral())),revision:CENTRAL_REVISION,reason:PENDING_REASON}).catch(()=>toast('Não foi possível preservar o rascunho local.','err'));atualizarEstadoProtecao();
-  clearTimeout(_syncTimer);
-  _syncTimer=setTimeout(sincronizarSupabase,800);
+  const generation=DB_GENERATION;
+  const persistencia=idbSet('mapa_pending_draft',{payload:JSON.parse(JSON.stringify(payloadCentral())),revision:CENTRAL_REVISION,reason:PENDING_REASON});
+  atualizarEstadoProtecao();clearTimeout(_syncTimer);
+  return persistencia.then(()=>{if(generation===DB_GENERATION&&LOCAL_DIRTY)_syncTimer=setTimeout(sincronizarSupabase,800);return true;}).catch(()=>{SYNC_ERRO='Não foi possível preservar o rascunho local.';toast(SYNC_ERRO,'err');return false;});
 }
 
 let _recuperacaoCentralEmCurso=false;
@@ -2700,8 +2779,22 @@ async function arquivarRascunhoAnterior(draft){
  await idbSet('mapa_pending_draft',null);
  await mostrarRascunhoArquivado(key);
 }
-async function mostrarRascunhoArquivado(){
+async function mostrarRascunhoArquivado(key){
  document.getElementById('rascunhoArquivado')?.remove();
+ if(!AUTH_ADMIN)return;
+ key=key||await idbGet('mapa_last_draft_archive');
+ if(!key)return;
+ const draft=await idbGet(key);
+ if(!draft?.payload||!AUTH_ADMIN)return;
+ const host=document.getElementById('estadoProtecao')?.closest('.panel-body');
+ if(!host)return;
+ const aviso=document.createElement('div');aviso.id='rascunhoArquivado';aviso.className='alert alert-gold';
+ const txt=document.createElement('span');txt.textContent='Há um rascunho de revisão anterior arquivado neste navegador. Exporte para conferência; para importar movimentos novamente use a planilha original na base atual.';
+ const btn=document.createElement('button');btn.className='btn btn-outline btn-sm';btn.textContent='Exportar rascunho arquivado';
+ btn.onclick=async()=>{if(!await autorizarExportacao('configuracoes','json')||!AUTH_ADMIN)return;
+  const url=URL.createObjectURL(new Blob([JSON.stringify(draft.payload,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='rascunho_mapa_'+todayISO()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
+ };
+ aviso.append(txt,btn);host.prepend(aviso);
 }
 async function conferirBaseReidentificacao(){
  if(_syncPromise)await _syncPromise;
@@ -2798,8 +2891,7 @@ async function saveDB(part){
     if(!part || part==='setores') gravacoes.push(idbSet(LS_KEYS.setores, DB.setores));
     if(!part || part==='config') gravacoes.push(idbSet(LS_KEYS.config, DB.config));
     await Promise.all(gravacoes);
-    agendarSyncCentral();
-    return true;
+    return await agendarSyncCentral()!==false;
   }catch(e){
     console.error('Erro ao salvar dados', e);
     toast('Erro ao salvar os dados neste navegador. Faça um backup (Configurações) imediatamente.', 'err');
