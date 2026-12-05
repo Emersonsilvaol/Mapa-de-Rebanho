@@ -4,7 +4,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
-<meta name="mapa-build" content="2026-10-06-controle-posicoes-v30">
+<meta name="mapa-build" content="2026-12-04-auditoria-movimentacoes-v1">
 
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
@@ -1524,7 +1524,6 @@ thead th{
       <button class="btn btn-outline" id="btnExportAtualXlsx" type="button" onclick="exportarMapaAtual('xlsx')">Exportar XLSX</button>
       <button class="btn btn-outline" id="btnExportAtualPdf" type="button" onclick="exportarMapaAtual('pdf')">Exportar PDF</button>
     </div>
-    <div id="mapaAtualAlertas"></div>
     <div id="mapaAtualResumo"></div>
     <div class="panel" id="painelAnimais">
       <div class="panel-head">
@@ -1599,6 +1598,10 @@ thead th{
   <section id="view-inventario" class="view">
     <h2 class="view-title">Inventário / Auditoria de Campo</h2>
     <p class="view-sub">Importe a coleta de campo e compare automaticamente com o rebanho ativo do sistema. A auditoria não altera o saldo.</p>
+    <div class="panel admin-only" id="painelAuditoriaMovimentacoes">
+      <div class="panel-head"><div><h3>Auditoria de movimentações</h3><span class="sub">Baixas duplicadas e divergências operacionais</span></div></div>
+      <div class="panel-body"><div class="toolbar" style="padding:0;margin-bottom:12px"><div class="field"><label for="auditoriaMovData">Data de referência</label><input type="date" id="auditoriaMovData"></div><button type="button" class="btn btn-outline" onclick="renderInventario()">Atualizar auditoria</button></div><div id="mapaAtualAuditoriaBody" aria-live="polite"></div></div>
+    </div>
     <div class="panel">
       <div class="panel-head"><div><h3>Importação da Auditoria</h3><span class="sub">Modelo padrão: SISBOV, SEXO, RAÇA, SETOR e LOCAL</span></div></div>
       <div class="panel-body">
@@ -4385,7 +4388,7 @@ function rodarAuditoria(){
     if(m.sisbov && ['Morte','Venda Frigorífico','Venda Terceiro','Transferência entre Seções'].includes(m.tipo) && !sisbovsAnimais.has(normalizarSisbov(m.sisbov))) alertas.push({tipo:`${m.tipo} de SISBOV inexistente`, ref:m.sisbov});
   });
   const {inconsistencias} = buildMapaNaData(todayISO());
-  inconsistencias.forEach(i=> alertas.push({tipo:'Inconsistência de saldo', ref:`${i.setor} · ${i.sexo} · ${i.categoria} — faltaram ${i.faltante}` }));
+  inconsistencias.forEach(i=> alertas.push({tipo:String(i.msg||'').startsWith('Baixa duplicada ignorada')?'Baixa duplicada ignorada':'Divergência operacional', ref:`${i.sisbov||'—'} · ${i.setor||'—'} · ${i.msg||''}` }));
   return alertas;
 }
 
@@ -5389,7 +5392,7 @@ async function renderMapaAtual(){
   if(!dataInput.value) dataInput.value = todayISO();
   const ref = dataInput.value;
   mapaAtualCache = buildMapaNaData(ref);
-  const {animais, inconsistencias} = mapaAtualCache;
+  const {animais} = mapaAtualCache;
   const ativosCabecalho = animais.filter(a=>String(a.status||'').trim().toUpperCase()==='ATIVO');
   setHeaderHerdCount(ativosCabecalho.length);
   popularFiltrosLocal();
@@ -5397,45 +5400,28 @@ async function renderMapaAtual(){
   const ativos = animais.filter(a=>a.status==='ATIVO').filter(a=>!localFiltro || String(a.localAtual||'')===localFiltro);
   renderMapaGridPanel(ativos, 'mapaAtualResumo', `MAPA FINAL — ${ativos.length.toLocaleString('pt-BR')} animais`, `Referência: ${formatBR(ref)}`, 'final');
 
-  const alertBox = document.getElementById('mapaAtualAlertas');
-  alertBox.innerHTML = inconsistencias.length ?
-    `<div class="alert alert-red">${svgIcon('alert')}<span><b>Existe uma inconsistência de saldo:</b> foram identificadas saídas superiores ao estoque disponível.
-      <ul style="margin:6px 0 0 18px;padding:0;">${inconsistencias.slice(0,10).map(i=>`<li>${i.msg}</li>`).join('')}</ul></span></div>`
-    : '';
-  renderAuditoriaMapaAtual(inconsistencias, ref);
   renderAnimaisTable();
   renderHeaderCounters();
 }
 
 function renderAuditoriaMapaAtual(inconsistencias, ref){
   const el=document.getElementById('mapaAtualAuditoriaBody');
-  if(!el) return;
+  if(!el)return;
   const lista=inconsistencias||[];
   if(!lista.length){
-    el.innerHTML=`<div class="alert alert-green">${svgIcon('stack')}<span><b>Nenhuma inconsistência operacional na data ${formatBR(ref)}.</b> Todas as entradas, transferências e saídas identificadas puderam ser conciliadas.</span></div>`;
+    el.innerHTML='<div class="alert alert-green">Nenhuma ocorrência operacional até '+esc(formatBR(ref))+'.</div>';
     return;
   }
-  const linhas=lista.map((i,n)=>{
-    const ehTransf=i.tipo==='Transferência entre Seções';
-    const ehPendente=String(i.msg||'').includes('pendente');
-    const causa=ehTransf
-      ? 'A transferência informa um SISBOV/identificador, mas ele não foi encontrado entre os animais disponíveis antes da data do evento.'
-      : ehPendente
-        ? 'A saída está registrada, porém o SISBOV ainda não possui uma entrada ou cadastro correspondente no mapa.'
-        : 'A quantidade solicitada na saída é maior que o estoque ativo que o sistema encontrou no setor e nos filtros informados.';
-    const impacto=ehTransf
-      ? 'O animal não mudou de setor; o saldo por setor pode ficar diferente do documento de movimentação.'
-      : ehPendente
-        ? 'Nenhum animal foi baixado automaticamente para evitar baixar outro SISBOV por aproximação.'
-        : `Ficaram ${i.faltante||0} cabeça(s) sem baixa; o mapa pode ficar maior que o saldo documental.`;
-    const correcao=ehTransf
-      ? 'Confirme o SISBOV, brinco ou chip no cadastro; confira a data, o setor de origem e o destino; depois edite a movimentação ou use “Reprocessar dados dos animais”.'
-      : ehPendente
-        ? 'Cadastre primeiro a entrada em “Animais sem auditar” com o mesmo SISBOV e data anterior ou igual à saída; depois reprocese o mapa.'
-        : 'Confira quantidade, setor, sexo e categoria. Cadastre a entrada faltante ou corrija o setor; não altere outro SISBOV apenas para fechar o saldo.';
-    return `<tr><td class="num">${n+1}</td><td>${formatBR(i.data)}</td><td><b>${i.tipo}</b><br><span style="font-size:11px;color:var(--cinza-600);">${i.sisbov||'Identificador não informado'}</span></td><td>${i.setor||'—'}</td><td>${causa}</td><td>${impacto}</td><td>${correcao}</td></tr>`;
+  const duplicada=i=>String(i.msg||'').startsWith('Baixa duplicada ignorada');
+  const duplicadas=lista.filter(duplicada).length;
+  const outras=lista.length-duplicadas;
+  const linhas=lista.map(i=>{
+    const dup=duplicada(i);
+    const impacto=dup?'Sem nova baixa no saldo.':Number(i.faltante)>0?'Movimentação não conciliada integralmente.':'Movimentação bloqueada ou ignorada; conferir o histórico.';
+    const acao=dup?'Conferir a movimentação original e o registro duplicado.':'Conferir SISBOV, data, setor e documento de origem.';
+    return '<tr><td>'+esc(formatBR(i.data))+'</td><td>'+esc(String(i.tipo||'—'))+'</td><td>'+esc(String(i.sisbov||'—'))+'</td><td>'+esc(String(i.setor||'—'))+'</td><td><span class="badge '+(dup?'badge-gold':'badge-red')+'">'+(dup?'Baixa duplicada':'Divergência operacional')+'</span><br>'+esc(String(i.msg||''))+'</td><td>'+esc(impacto)+'</td><td>'+esc(acao)+'</td></tr>';
   }).join('');
-  el.innerHTML=`<p style="font-size:12px;color:var(--cinza-600);margin-top:0;">Foram encontradas <b>${lista.length}</b> ocorrência(s) na referência ${formatBR(ref)}. Use o identificador e a data para localizar o documento original.</p><div class="table-wrap"><table class="exec" style="min-width:1200px;"><thead><tr><th>#</th><th>Data</th><th>Movimentação / Identificador</th><th>Setor</th><th>O que aconteceu</th><th>Impacto no mapa</th><th>Como corrigir</th></tr></thead><tbody>${linhas}</tbody></table></div>`;
+  el.innerHTML='<p style="font-size:12px;color:var(--cinza-600);margin-top:0;">Até '+esc(formatBR(ref))+' · '+duplicadas+' baixa(s) duplicada(s) ignorada(s) · '+outras+' outra(s) ocorrência(s).</p><div class="table-wrap"><table class="exec" style="min-width:850px"><thead><tr><th>Data</th><th>Movimentação</th><th>SISBOV</th><th>Setor</th><th>Ocorrência</th><th>Impacto no mapa</th><th>Conferência</th></tr></thead><tbody>'+linhas+'</tbody></table></div>';
 }
 
 function animaisAtivosFiltrados(){
@@ -6974,6 +6960,7 @@ function irParaView(view){
   if(view==='mortalidade') renderMortalidadeModulo();
   if(view==='projecaoIdade'&&typeof renderProjecaoIdade==='function'){renderProjecaoIdade();void atualizarProjecaoIdade();}
   if(view==='mapaAtual') renderMapaAtual();
+  if(view==='inventario') renderInventario();
   if(view==='relatorio') renderRelatorio();
   if(view==='fichaAnimal') renderFichaAnimal();
   if(view==='mortalidade') renderMortalidade();
@@ -7021,7 +7008,16 @@ function desfazerUltimaOperacao(){
 }
 
 let INV_RESULTADO=null;
-function renderInventario(){}
+function renderInventario(){
+  const painel=document.getElementById('painelAuditoriaMovimentacoes');
+  const data=document.getElementById('auditoriaMovData');
+  if(!painel||!data)return;
+  if(!AUTH_ADMIN||!podeAcesso('inventario','ver')){painel.hidden=true;return;}
+  painel.hidden=false;
+  if(!data.value)data.value=document.getElementById('mapaAtualData')?.value||todayISO();
+  const ref=data.value||todayISO();
+  renderAuditoriaMapaAtual(buildMapaNaData(ref).inconsistencias,ref);
+}
 
 function baixarModeloInventario(){
   const ws=XLSX.utils.json_to_sheet([
