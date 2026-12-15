@@ -4,7 +4,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
-<meta name="mapa-build" content="2026-12-15-reidentificacao-v2">
+<meta name="mapa-build" content="2026-12-15-reidentificacao-v3">
 
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
@@ -2862,7 +2862,7 @@ function mostrarPendenciaReid(){
   const {novas,repetidas}=diferencaReid(BASE_CONFIRMADA,DB);
   const onde=AUTH_ADMIN?'Abra Configurações / Backup para conferir.':'Use Conferir base para verificar.';
   aviso.textContent=CONFLITO_CENTRAL?'A base mudou. O rascunho está preservado. '+onde:
-    repetidas.length?'O rascunho contém repetição de uma troca. O envio foi bloqueado. '+onde:
+    repetidas.length?'O envio foi bloqueado. Trocas repetidas no rascunho: '+repetidas.length+'. Outras reidentificações a conferir: '+novas.length+'. '+onde:
     novas.length?'Reidentificações no navegador sem confirmação na nuvem: '+novas.length+'. '+onde:
     'Há alterações locais sem confirmação na nuvem. '+onde;
 }
@@ -2993,8 +2993,40 @@ function rascunhoRepeteReid(base,local){
   const orig=structuredClone(base),copia=structuredClone(local);
   copia.movimentacoes.length=orig.movimentacoes.length;
   normalizarSetoresPersistidos(orig);normalizarSetoresPersistidos(copia);
-  for(const b of [orig,copia])for(const a of b.animais)if(ids.has(a.id))delete a.updatedAt;
-  return ['animais','movimentacoes','setores','config'].every(k=>JSON.stringify(orig[k])===JSON.stringify(copia[k]));
+  // O Postgres devolve os campos do JSON em outra ordem. A data da
+  // consulta fica no cache, mas não representa uma edição da configuração.
+  for(const b of [orig,copia]){
+    if(!b.config)return false;
+    delete b.config._centralUpdatedAt;
+    for(const a of b.animais)if(ids.has(a.id))delete a.updatedAt;
+  }
+  return ['animais','movimentacoes','setores','config'].every(k=>conteudoReidIgual(orig[k],copia[k]));
+}
+function conteudoReidIgual(a,b){
+  if(a===b)return true;
+  if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)!==Array.isArray(b))return false;
+  if(Array.isArray(a))return a.length===b.length&&a.every((v,i)=>conteudoReidIgual(v,b[i]));
+  const keys=Object.keys(a);
+  return keys.length===Object.keys(b).length&&keys.every(k=>Object.hasOwn(b,k)&&conteudoReidIgual(a[k],b[k]));
+}
+async function arquivarRepeticaoReid(draft){
+  // Preserve a cópia integral antes de liberar o formulário. Outra aba pode
+  // ter trocado o rascunho desde a leitura, por isso confira na transação.
+  const db=await abrirIDB(),key='mapa_draft_archive_'+Date.now()+'_'+uid('draft');
+  return new Promise(resolve=>{
+    const tx=db.transaction(IDB_STORE,'readwrite'),store=tx.objectStore(IDB_STORE);
+    tx.oncomplete=()=>resolve(true);
+    tx.onabort=()=>resolve(false);
+    const req=store.get('mapa_pending_draft');
+    req.onsuccess=()=>{
+      if(!AUTH_ADMIN||ACESSO_SUSPENSO||!conteudoReidIgual(req.result,draft)){tx.abort();return;}
+      try{
+        store.put({...draft,repeticaoReid:true,arquivadoEm:new Date().toISOString()},key);
+        store.put(key,'mapa_last_draft_archive');
+        store.put(null,'mapa_pending_draft');
+      }catch{tx.abort();}
+    };
+  });
 }
 
 async function recuperarBaseCentralAposInicio(){
@@ -3012,9 +3044,10 @@ async function loadDB(){
    if(draft?.payload){
     const igual=central&&['animais','movimentacoes','setores','config'].every(k=>JSON.stringify(draft.payload[k])===JSON.stringify(BASE_CONFIRMADA[k]));
     if(igual){await idbSet('mapa_pending_draft',null).catch(()=>{});}
-    else if(central&&draft.revision===CENTRAL_REVISION&&rascunhoRepeteReid(BASE_CONFIRMADA,draft.payload)){
-      await arquivarRascunhoAnterior({...draft,repeticaoReid:true});
-      PENDING_REASON='';
+    else if(central&&draft.revision===CENTRAL_REVISION&&rascunhoRepeteReid(BASE_CONFIRMADA,draft.payload)&&
+            await arquivarRepeticaoReid(draft).catch(()=>false)){
+      LOCAL_DIRTY=false;CONFLITO_CENTRAL=false;PENDING_REASON='';
+      atualizarEstadoProtecao();
       toast('Troca já confirmada na nuvem. Uma cópia do rascunho repetido ficou em Configurações / Backup.','ok');
     }
     else{
