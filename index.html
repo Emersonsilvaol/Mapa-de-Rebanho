@@ -3898,12 +3898,19 @@ function buildMapaNaData(refISO){
 
   function acharAnimalMovimentacao(m){
     if(m.animalId && state.has(m.animalId)) return state.get(m.animalId);
-    const sisbov=normalizarSisbov(m.sisbov), brinco=String(m.brinco||'').trim(), chip=String(m.chip||'').trim();
-    const indexed=stateIndex.first(m);if(indexed)return indexed;
+    // SISBOV completo e vínculo interno têm prioridade. Brinco/chip só
+    // podem identificar um animal quando o SISBOV não foi informado.
+    const sisbov=normalizarSisbov(m.sisbov);
+    const vinculacao=m.animalId&&masterIds.get(m.animalId);
+    const encontrados=sisbov?stateIndex.candidates({sisbov},['sisbov']):(!vinculacao?stateIndex.candidates(m,['brinco','chip']):[]);
+    if(encontrados.length===1)return encontrados[0];
+    if(encontrados.length>1&&!vinculacao)return null;
     // Recuperação de segurança: entradas de auditoria podem estar cadastradas
     // em DB.animais com origem "compra", embora ainda não tenham sido criadas
     // no estado por uma importação/ordem histórica inconsistente.
-    const cadastrado=(m.animalId&&masterIds.get(m.animalId))||masterIndex.first(m);
+    const candidatos=sisbov?masterIndex.candidates({sisbov},['sisbov']):masterIndex.candidates(m,['brinco','chip']);
+    const cadastrado=vinculacao||(candidatos.length===1?candidatos[0]:null);
+    if(cadastrado&&state.has(cadastrado.id))return state.get(cadastrado.id);
     if(cadastrado){
       const recuperado={id:cadastrado.id, sisbov:cadastrado.sisbov, brinco:cadastrado.brinco,
         chip:cadastrado.chip, sexo:cadastrado.sexo, raca:cadastrado.raca,
@@ -3915,7 +3922,9 @@ function buildMapaNaData(refISO){
     return null;
   }
   function criarAnimal(m, index){
-    const master=buscarAnimalPorSisbov(m.sisbov)||masterIndex.candidates(m,['brinco','chip'])[0]||null;
+    const sisbov=normalizarSisbov(m.sisbov);
+    const secundarios=sisbov?[]:masterIndex.candidates(m,['brinco','chip']);
+    const master=(m.animalId&&masterIds.get(m.animalId))||(sisbov?buscarAnimalPorSisbov(sisbov):(secundarios.length===1?secundarios[0]:null));
     const idBase = master ? master.id : uid('agg');
     const novo = {
       id: m.quantidade>1 ? `${idBase}_${index}` : idBase,
@@ -3989,7 +3998,7 @@ function buildMapaNaData(refISO){
 
   movs.forEach(m0=>{
     const m = {...m0, tipo:tipoOperacionalMov(m0)};
-    if(compraComTransferenciaCorrespondente(m0)) return;
+    if((m.tipo==='Compra'||m.tipo==='Transferência entre Seções')&&compraComTransferenciaCorrespondente(m0)) return;
     if(m.tipo==='Nascimento' || m.tipo==='Compra' || m.tipo==='Animais sem auditar'){
       if((m.sisbov || m.brinco || m.chip || m.animalId) && m.quantidade<=1){
         let alvo = acharAnimalMovimentacao(m);
@@ -4015,14 +4024,14 @@ function buildMapaNaData(refISO){
       return;
     }
     if(m.tipo==='Reidentificação'){
-      const alvo = (m.animalId && state.get(m.animalId)) || acharAnimalMovimentacao({...m,brinco:m.brincoAnterior||m.brinco});
+      const alvo = (m.animalId && state.get(m.animalId)) || acharAnimalMovimentacao({...m,sisbov:m.sisbovAnterior||m.sisbov,brinco:m.brincoAnterior||m.brinco});
       if(!alvo){ inconsistencias.push({data:m.data,tipo:m.tipo,sisbov:m.sisbov||'—',setor:m.setorOrigem||'—',sexo:m.sexo,categoria:'—',faltante:0,msg:`Reidentificação pendente: brinco anterior ${m.brincoAnterior||m.brinco||'não informado'} não localizado.`}); return; }
       const sisbovNovo=String(m.sisbovNovo||'').trim();
       const brincoNovo=String(m.brincoNovo||(sisbovNovo.length===15?sisbovNovo.slice(8,14):'')).trim();
       const conflito=Array.from(state.values()).some(v=>v.id!==alvo.id && ((sisbovNovo && String(v.sisbov||'').trim()===sisbovNovo) || (brincoNovo && String(v.brinco||'').trim()===brincoNovo)));
       if(!sisbovNovo || sisbovNovo.length!==15 || conflito){ inconsistencias.push({data:m.data,tipo:m.tipo,sisbov:sisbovNovo||alvo.sisbov||'—',setor:alvo.setorAtual,sexo:alvo.sexo,categoria:'—',faltante:0,msg:`Reidentificação bloqueada: novo SISBOV ${sisbovNovo||'não informado'} é inválido ou já pertence a outro animal.`}); return; }
-      const sisbovAnterior=alvo.sisbov;
-      const brincoAnterior=alvo.brinco;
+      const sisbovAnterior=m.sisbovAnterior||alvo.sisbov;
+      const brincoAnterior=m.brincoAnterior||alvo.brinco;
       alvo.sisbov=sisbovNovo;
       alvo.brinco=brincoNovo;
       stateIndex.add(alvo);
